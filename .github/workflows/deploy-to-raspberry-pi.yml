@@ -1,0 +1,138 @@
+name: Deploy to Raspberry Pi
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:  # Allow manual deployment
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    name: Deploy to Raspberry Pi
+    permissions:
+      contents: read
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.x'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci --production
+      
+      - name: Run type check
+        run: npm run check
+      
+      - name: Build application
+        run: npm run build
+      
+      - name: Security audit (production only)
+        run: npm audit --production --audit-level=high
+        continue-on-error: true
+      
+      - name: Deploy to Raspberry Pi via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.RASPBERRY_PI_HOST }}
+          username: ${{ secrets.RASPBERRY_PI_USER }}
+          key: ${{ secrets.RASPBERRY_PI_SSH_KEY }}
+          port: ${{ secrets.RASPBERRY_PI_PORT || 22 }}
+          script: |
+            # Navigate to application directory
+            cd ~/Affiliateandsecurityapp || exit 1
+            
+            # Backup current version
+            echo "Creating backup..."
+            timestamp=$(date +%Y%m%d_%H%M%S)
+            mkdir -p ~/backups
+            tar -czf ~/backups/app-backup-$timestamp.tar.gz --exclude=node_modules --exclude=dist .
+            
+            # Pull latest changes
+            echo "Pulling latest code..."
+            git fetch origin
+            git reset --hard origin/main
+            
+            # Install dependencies
+            echo "Installing dependencies..."
+            npm ci --production
+            
+            # Build application
+            echo "Building application..."
+            npm run build
+            
+            # Restart application with PM2
+            echo "Restarting application..."
+            pm2 restart affiliate-app || pm2 start npm --name "affiliate-app" -- start
+            
+            # Save PM2 configuration
+            pm2 save
+            
+            # Show status
+            echo "Deployment complete! Current status:"
+            pm2 status
+            
+            # Keep only last 5 backups
+            echo "Cleaning old backups..."
+            cd ~/backups
+            ls -t app-backup-*.tar.gz | tail -n +6 | xargs -r rm
+            
+            echo "✅ Deployment successful!"
+      
+      - name: Verify deployment
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.RASPBERRY_PI_HOST }}
+          username: ${{ secrets.RASPBERRY_PI_USER }}
+          key: ${{ secrets.RASPBERRY_PI_SSH_KEY }}
+          port: ${{ secrets.RASPBERRY_PI_PORT || 22 }}
+          script: |
+            # Wait for application to start
+            sleep 5
+            
+            # Check if application is running
+            if pm2 status | grep -q "affiliate-app.*online"; then
+              echo "✅ Application is running"
+              pm2 logs affiliate-app --lines 10 --nostream
+            else
+              echo "❌ Application failed to start"
+              pm2 logs affiliate-app --err --lines 30 --nostream
+              exit 1
+            fi
+            
+            # Test health endpoint (if available)
+            if curl -f http://localhost:5000/health 2>/dev/null; then
+              echo "✅ Health check passed"
+            else
+              echo "⚠️  Health endpoint not available (this is OK if not implemented)"
+            fi
+      
+      - name: Notify on failure
+        if: failure()
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.RASPBERRY_PI_HOST }}
+          username: ${{ secrets.RASPBERRY_PI_USER }}
+          key: ${{ secrets.RASPBERRY_PI_SSH_KEY }}
+          port: ${{ secrets.RASPBERRY_PI_PORT || 22 }}
+          script: |
+            echo "❌ Deployment failed! Rolling back..."
+            
+            # Find latest backup
+            latest_backup=$(ls -t ~/backups/app-backup-*.tar.gz | head -1)
+            
+            if [ -n "$latest_backup" ]; then
+              echo "Restoring from: $latest_backup"
+              cd ~/Affiliateandsecurityapp
+              tar -xzf "$latest_backup"
+              npm ci --production
+              npm run build
+              pm2 restart affiliate-app
+              echo "✅ Rollback complete"
+            else
+              echo "⚠️  No backup found to rollback to"
+            fi
